@@ -446,6 +446,31 @@ class TextTower(nnx.Module):
         self.norm = norm
 
 
+class VLM(nnx.Module):
+    """SmolVLM2: SigLIP vision tower + connector, token embeddings, and the text tower.
+
+    Mirrors the checkpoint's own grouping (`vlm.model.vision_model`, `vlm.model.connector`,
+    `vlm.model.text_model`), so the loader's prefix table is a straight rename.
+    """
+
+    def __init__(self, cfg: SmolVLAConfig, *, rngs: nnx.Rngs, param_dtype: jnp.dtype):
+        self.vision = VisionTower(cfg, rngs=rngs, param_dtype=param_dtype)
+        self.embed_tokens = nnx.Embed(
+            cfg.vocab_size, cfg.width, param_dtype=param_dtype, rngs=rngs
+        )
+        self.text = TextTower(
+            [
+                DecoderLayer(
+                    cfg, cfg.width, cfg.ffn, rngs=rngs, param_dtype=param_dtype
+                )
+                for _ in range(cfg.num_layers)
+            ],
+            nnx.RMSNorm(
+                cfg.width, epsilon=cfg.rms_eps, param_dtype=param_dtype, rngs=rngs
+            ),
+        )
+
+
 # --------------------------------------------------------------------------------------
 # the policy
 # --------------------------------------------------------------------------------------
@@ -467,19 +492,7 @@ class SmolVLA(nnx.Module):
             nnx.RMSNorm, epsilon=cfg.rms_eps, param_dtype=param_dtype, rngs=rngs
         )
 
-        self.vision = VisionTower(cfg, rngs=rngs, param_dtype=param_dtype)
-        self.embed_tokens = nnx.Embed(
-            cfg.vocab_size, cfg.width, param_dtype=param_dtype, rngs=rngs
-        )
-        self.text = TextTower(
-            [
-                DecoderLayer(
-                    cfg, cfg.width, cfg.ffn, rngs=rngs, param_dtype=param_dtype
-                )
-                for _ in range(cfg.num_layers)
-            ],
-            norm(cfg.width),
-        )
+        self.vlm = VLM(cfg, rngs=rngs, param_dtype=param_dtype)
         # cross-attention layers project the text tower's k/v, so their k/v inputs are narrower
         self.expert = TextTower(
             [
@@ -516,12 +529,12 @@ class SmolVLA(nnx.Module):
         embs, pad_masks, att_masks = [], [], []
 
         for img, img_mask in zip(images, img_masks, strict=True):
-            img_emb = self.vision(img) * math.sqrt(self.cfg.width)
+            img_emb = self.vlm.vision(img) * math.sqrt(self.cfg.width)
             embs.append(img_emb)
             pad_masks.append(jnp.broadcast_to(img_mask[:, None], img_emb.shape[:2]))
             att_masks += [0] * img_emb.shape[1]
 
-        lang_emb = self.embed_tokens(lang_tokens) * math.sqrt(self.cfg.width)
+        lang_emb = self.vlm.embed_tokens(lang_tokens) * math.sqrt(self.cfg.width)
         embs.append(lang_emb)
         pad_masks.append(lang_masks)
         att_masks += [0] * lang_emb.shape[1]
@@ -567,7 +580,7 @@ class SmolVLA(nnx.Module):
     ) -> KVCache:
         """Run the text tower over the prefix and keep the per-layer post-RoPE k/v."""
         x, cache = prefix_embs, []
-        for layer in self.text.layers:
+        for layer in self.vlm.text.layers:
             q, k, v = layer.self_attn.qkv(layer.input_layernorm(x))
             q = apply_rope(q, positions, self.cfg.rope_theta)
             k = apply_rope(k, positions, self.cfg.rope_theta)
@@ -638,7 +651,7 @@ class SmolVLA(nnx.Module):
 
         xp, xs = prefix_embs, suffix_embs
         for i, (text_layer, expert_layer) in enumerate(
-            zip(self.text.layers, self.expert.layers, strict=True)
+            zip(self.vlm.text.layers, self.expert.layers, strict=True)
         ):
             hp, hs = text_layer.input_layernorm(xp), expert_layer.input_layernorm(xs)
             if self.cfg.is_self_attn(i):
@@ -668,7 +681,7 @@ class SmolVLA(nnx.Module):
                 att_s = attend(qs, ks, vs, mask_2d[:, prefix_len:, :prefix_len])
             xp, xs = text_layer(xp, att_p), expert_layer(xs, att_s)
 
-        return self.text.norm(xp), self.expert.norm(xs)
+        return self.vlm.text.norm(xp), self.expert.norm(xs)
 
     # -- inference / training ----------------------------------------------------------
 
@@ -747,14 +760,14 @@ _EXPERT = "model.vlm_with_expert.lm_expert."
 # match theirs (q_proj, mlp.gate_proj, input_layernorm, fc1, ...), except the vision
 # tower's `o_proj` -> `out_proj`, handled in `_torch_key`.
 _PREFIXES = {
-    "vision.patch_embedding": _VLM + "vision_model.embeddings.patch_embedding",
-    "vision.pos_embedding": _VLM + "vision_model.embeddings.position_embedding",
-    "vision.layers": _VLM + "vision_model.encoder.layers",
-    "vision.post_layernorm": _VLM + "vision_model.post_layernorm",
-    "vision.connector": _VLM + "connector.modality_projection.proj",
-    "embed_tokens": _VLM + "text_model.embed_tokens",
-    "text.layers": _VLM + "text_model.layers",
-    "text.norm": _VLM + "text_model.norm",
+    "vlm.vision.patch_embedding": _VLM + "vision_model.embeddings.patch_embedding",
+    "vlm.vision.pos_embedding": _VLM + "vision_model.embeddings.position_embedding",
+    "vlm.vision.layers": _VLM + "vision_model.encoder.layers",
+    "vlm.vision.post_layernorm": _VLM + "vision_model.post_layernorm",
+    "vlm.vision.connector": _VLM + "connector.modality_projection.proj",
+    "vlm.embed_tokens": _VLM + "text_model.embed_tokens",
+    "vlm.text.layers": _VLM + "text_model.layers",
+    "vlm.text.norm": _VLM + "text_model.norm",
     "expert.layers": _EXPERT + "layers",
     "expert.norm": _EXPERT + "norm",
     "state_proj": "model.state_proj",
@@ -770,13 +783,13 @@ _IGNORED = frozenset({"model.vlm_with_expert.vlm.lm_head.weight"})
 
 
 def _torch_key(path: tuple) -> str:
-    """('text','layers',3,'self_attn','q_proj','kernel') -> '...layers.3.self_attn.q_proj.weight'."""
+    """('vlm','text','layers',3,'self_attn','q_proj','kernel') -> '...layers.3.self_attn.q_proj.weight'."""
     parts = [str(p) for p in path]
-    for depth in (2, 1):
+    for depth in (3, 2, 1):  # longest matching module prefix wins
         prefix = ".".join(parts[:depth])
         if prefix in _PREFIXES:
             middle = parts[depth:-1]
-            if prefix == "vision.layers":
+            if prefix == "vlm.vision.layers":
                 middle = ["out_proj" if m == "o_proj" else m for m in middle]
             return ".".join([_PREFIXES[prefix], *middle, _PARAMS[parts[-1]]])
     raise KeyError(f"no lerobot key for nnx path {path}")
@@ -840,8 +853,6 @@ def load_smolvla(
     filled = nnx.statelib.FlatState.from_sorted_keys_values(abstract.paths, values)
     nnx.update(model, filled.to_nested_state())
     return model
-
-
 
 
 def main():
