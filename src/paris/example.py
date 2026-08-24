@@ -21,6 +21,7 @@ import os
 
 os.environ.setdefault("MUJOCO_GL", "egl")
 
+from PIL import Image
 import imageio.v3 as iio
 import jax
 import jax.numpy as jnp
@@ -163,6 +164,13 @@ def observe(
     return images, state_deg, np.concatenate(frames, axis=1)
 
 
+def to_pil(arr: jax.Array) -> Image.Image:
+    arr = np.array(jnp.transpose(arr, (1, 2, 0)))
+    if np.issubdtype(arr.dtype, np.floating):
+        arr = (np.clip(arr, 0, 1) * 255).astype(np.uint8)
+    return Image.fromarray(arr)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--task", default="pick up the red cube")
@@ -208,5 +216,5 @@ def main() -> None:
     print(f"wrote {args.out} ({len(frames)} frames of {CAMERAS})")
 
 
-if __name__ == "__main__":
+if __name__ == "__main__" and "__file__" in globals():
     main()

@@ -5,7 +5,7 @@ faithful to `lerobot.policies.smolvla` (checked by `scripts/port_smolvla.py`).
 
 Architecture, for `lerobot/smolvla_base`:
 
-    prefix (VLM stream, width 960)          suffix (action expert, width 720)
+    prefix (text tower, width 960)          suffix (action expert, width 720)
     ┌──────────────────────────────┐        ┌─────────────────────────────┐
     │ 3x image -> SigLIP -> pixel  │        │ noisy action chunk (50x32)  │
     │   shuffle -> 64 tokens each  │        │   + sinusoidal timestep     │
@@ -13,18 +13,18 @@ Architecture, for `lerobot/smolvla_base`:
     │ 1 state token (state_proj)   │ ─────► │                             │
     │ 16 SmolLM2 layers            │        │ 16 layers, interleaved:     │
     └──────────────────────────────┘        │  even -> joint self-attn    │
-                                            │  odd  -> cross-attn to VLM  │
+                                            │  odd  -> cross-attn to text │
                                             │ -> action_out_proj -> v_t   │
                                             └─────────────────────────────┘
 
 Flow matching: `sample_actions` integrates the velocity field with forward Euler from
-t=1 (noise) to t=0 (actions) in `num_steps` steps, reusing one VLM k/v cache.
+t=1 (noise) to t=0 (actions) in `num_steps` steps, reusing one text-tower k/v cache.
 
 Deliberate quirks copied from the reference (do not "fix" these without retraining):
   * RoPE uses theta=10_000, although SmolVLM2's text config says 100_000.
   * Image and language embeddings are scaled by sqrt(width) (openpi heritage).
   * Action tokens attend causally to each other (`att_masks = [1] * chunk_size`).
-  * The action expert re-projects the *post-RoPE* VLM keys/values in cross-attn layers.
+  * The action expert re-projects the *post-RoPE* text-tower keys/values in cross-attn layers.
   * `nnx.LayerNorm` runs with `use_fast_variance=False`: torch's two-pass variance.
 """
 
@@ -247,7 +247,7 @@ class Attention(nnx.Module):
     """q/k/v/o projections only: the attention itself is driven by the enclosing module.
 
     `kv_width` differs from `width` in the expert's cross-attention layers, whose k/v
-    projections consume the VLM's flattened k/v instead of their own hidden states.
+    projections consume the text tower's flattened k/v instead of their own hidden states.
     """
 
     def __init__(
@@ -438,7 +438,7 @@ class VisionTower(nnx.Module):
         return self.connector(self.pixel_shuffle(x))
 
 
-class TextStack(nnx.Module):
+class TextTower(nnx.Module):
     """A stack of `DecoderLayer`s plus the final norm (VLM text tower or action expert)."""
 
     def __init__(self, layers: list[DecoderLayer], norm: nnx.RMSNorm):
@@ -471,7 +471,7 @@ class SmolVLA(nnx.Module):
         self.embed_tokens = nnx.Embed(
             cfg.vocab_size, cfg.width, param_dtype=param_dtype, rngs=rngs
         )
-        self.vlm = TextStack(
+        self.text = TextTower(
             [
                 DecoderLayer(
                     cfg, cfg.width, cfg.ffn, rngs=rngs, param_dtype=param_dtype
@@ -480,8 +480,8 @@ class SmolVLA(nnx.Module):
             ],
             norm(cfg.width),
         )
-        # cross-attention layers project the VLM's k/v, so their k/v inputs are narrower
-        self.expert = TextStack(
+        # cross-attention layers project the text tower's k/v, so their k/v inputs are narrower
+        self.expert = TextTower(
             [
                 DecoderLayer(
                     cfg,
@@ -556,7 +556,7 @@ class SmolVLA(nnx.Module):
     # -- attention plumbing ------------------------------------------------------------
 
     def _cross_attn_kv(self, layer: DecoderLayer, keys: jax.Array, values: jax.Array):
-        """Re-project the VLM's (post-RoPE) k/v into the expert's smaller k/v space."""
+        """Re-project the text tower's (post-RoPE) k/v into the expert's smaller k/v space."""
         attn = layer.self_attn
         flat_k = keys.reshape(*keys.shape[:2], -1)
         flat_v = values.reshape(*values.shape[:2], -1)
@@ -565,9 +565,9 @@ class SmolVLA(nnx.Module):
     def prefill(
         self, prefix_embs: jax.Array, mask_2d: jax.Array, positions: jax.Array
     ) -> KVCache:
-        """Run the VLM over the prefix and keep the per-layer post-RoPE k/v."""
+        """Run the text tower over the prefix and keep the per-layer post-RoPE k/v."""
         x, cache = prefix_embs, []
-        for layer in self.vlm.layers:
+        for layer in self.text.layers:
             q, k, v = layer.self_attn.qkv(layer.input_layernorm(x))
             q = apply_rope(q, positions, self.cfg.rope_theta)
             k = apply_rope(k, positions, self.cfg.rope_theta)
@@ -637,12 +637,12 @@ class SmolVLA(nnx.Module):
         suffix_pos = suffix_pos - suffix_pos.min(axis=1, keepdims=True)
 
         xp, xs = prefix_embs, suffix_embs
-        for i, (vlm_layer, expert_layer) in enumerate(
-            zip(self.vlm.layers, self.expert.layers, strict=True)
+        for i, (text_layer, expert_layer) in enumerate(
+            zip(self.text.layers, self.expert.layers, strict=True)
         ):
-            hp, hs = vlm_layer.input_layernorm(xp), expert_layer.input_layernorm(xs)
+            hp, hs = text_layer.input_layernorm(xp), expert_layer.input_layernorm(xs)
             if self.cfg.is_self_attn(i):
-                qp, kp, vp = vlm_layer.self_attn.qkv(hp)
+                qp, kp, vp = text_layer.self_attn.qkv(hp)
                 qs, ks, vs = expert_layer.self_attn.qkv(hs)
                 q = apply_rope(
                     jnp.concatenate([qp, qs], axis=1), positions, self.cfg.rope_theta
@@ -654,7 +654,7 @@ class SmolVLA(nnx.Module):
                 att = attend(q, k, v, mask_2d)
                 att_p, att_s = att[:, :prefix_len], att[:, prefix_len:]
             else:
-                qp, kp, vp = vlm_layer.self_attn.qkv(hp)
+                qp, kp, vp = text_layer.self_attn.qkv(hp)
                 qp = apply_rope(qp, prefix_pos, self.cfg.rope_theta)
                 kp = apply_rope(kp, prefix_pos, self.cfg.rope_theta)
                 att_p = attend(qp, kp, vp, mask_2d[:, :prefix_len, :prefix_len])
@@ -666,9 +666,9 @@ class SmolVLA(nnx.Module):
                 )
                 ks, vs = self._cross_attn_kv(expert_layer, kp, vp)
                 att_s = attend(qs, ks, vs, mask_2d[:, prefix_len:, :prefix_len])
-            xp, xs = vlm_layer(xp, att_p), expert_layer(xs, att_s)
+            xp, xs = text_layer(xp, att_p), expert_layer(xs, att_s)
 
-        return self.vlm.norm(xp), self.expert.norm(xs)
+        return self.text.norm(xp), self.expert.norm(xs)
 
     # -- inference / training ----------------------------------------------------------
 
@@ -753,8 +753,8 @@ _PREFIXES = {
     "vision.post_layernorm": _VLM + "vision_model.post_layernorm",
     "vision.connector": _VLM + "connector.modality_projection.proj",
     "embed_tokens": _VLM + "text_model.embed_tokens",
-    "vlm.layers": _VLM + "text_model.layers",
-    "vlm.norm": _VLM + "text_model.norm",
+    "text.layers": _VLM + "text_model.layers",
+    "text.norm": _VLM + "text_model.norm",
     "expert.layers": _EXPERT + "layers",
     "expert.norm": _EXPERT + "norm",
     "state_proj": "model.state_proj",
@@ -770,7 +770,7 @@ _IGNORED = frozenset({"model.vlm_with_expert.vlm.lm_head.weight"})
 
 
 def _torch_key(path: tuple) -> str:
-    """('vlm','layers',3,'self_attn','q_proj','kernel') -> '...layers.3.self_attn.q_proj.weight'."""
+    """('text','layers',3,'self_attn','q_proj','kernel') -> '...layers.3.self_attn.q_proj.weight'."""
     parts = [str(p) for p in path]
     for depth in (2, 1):
         prefix = ".".join(parts[:depth])
@@ -840,3 +840,10 @@ def load_smolvla(
     filled = nnx.statelib.FlatState.from_sorted_keys_values(abstract.paths, values)
     nnx.update(model, filled.to_nested_state())
     return model
+
+
+
+
+def main():
+    m = SmolVLA(SmolVLAConfig(), rngs=nnx.Rngs(0))
+    len(jax.tree.leaves(nnx.state(m, nnx.Param)))
