@@ -153,7 +153,7 @@ def main() -> int:
         report(
             "vision + connector",
             ref.vlm_with_expert.embed_image(t_images[0]),
-            model.vision(j_images[0]),
+            model.vlm.vision(j_images[0]),
         )
 
         # ------------------------------------------------- prefix embeddings

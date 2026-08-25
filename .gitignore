@@ -170,3 +170,5 @@ mujoco_playground/
 assets/
 output/
 _main.py
+data/
+
