@@ -15,6 +15,7 @@ successful episodes are kept, and `paris.training.dataset` reads the result.
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 
@@ -31,7 +32,7 @@ TASK = "pick up the red cube and lift it"
 CUBE_SIDE = 0.025
 CUBE_X = (0.19, 0.24)
 CUBE_Y = (-0.03, 0.03)
-LIFT_SUCCESS_Z = 0.06
+LIFT_SUCCESS_Z = sim.LIFT_SUCCESS_Z
 
 # The prongs are ~5 cm long, so the gripper has to come down almost vertically and back off
 # along that same axis - standing off vertically drives the fingertips into the cube. This
@@ -97,10 +98,7 @@ def run_episode(
 ) -> dict | None:
     """Execute the scripted plan, recording (state, action, frames) at every control step."""
     sim.reset(model, data)
-    adr = model.jnt_qposadr[model.body("cube").jntadr[0]]
-    data.qpos[adr : adr + 3] = [cube_xy[0], cube_xy[1], CUBE_SIDE / 2]
-    data.qpos[adr + 3 : adr + 7] = [1, 0, 0, 0]
-    mujoco.mj_forward(model, data)
+    sim.place_cube(model, data, cube_xy, CUBE_SIDE)
 
     cube = sim.cube_pos(model, data)
     plan_q = plan(model, data, cube)
@@ -156,10 +154,23 @@ def save_episode(out_dir: str, index: int, episode: dict) -> None:
 STD_FLOOR_DEG = 0.5
 
 
-def write_meta(out_dir: str, episodes: list[dict]) -> dict:
-    """Dataset statistics: state/action mean-std, which the policy normalizes with."""
-    states = np.concatenate([e["state"] for e in episodes])
-    actions = np.concatenate([e["action"] for e in episodes])
+def write_meta(out_dir: str) -> dict:
+    """Dataset statistics over every episode in `out_dir`, read back from disk.
+
+    Reading from disk (rather than from the episodes this process happened to collect)
+    keeps the statistics correct when a run appends to an existing dataset, or when several
+    sharded collectors write into the same directory.
+    """
+    states, actions = [], []
+    for path in sorted(glob.glob(os.path.join(out_dir, "episode_*.npz"))):
+        with np.load(path) as blob:
+            states.append(blob["state"])
+            actions.append(blob["action"])
+    if not states:
+        raise SystemExit(f"no episodes in {out_dir}")
+    episode_count = len(states)
+    states = np.concatenate(states)
+    actions = np.concatenate(actions)
     meta = {
         "task": TASK,
         "fps": sim.FPS,
@@ -167,7 +178,7 @@ def write_meta(out_dir: str, episodes: list[dict]) -> dict:
         "joints": list(sim.JOINTS),
         "render_size": sim.RENDER_SIZE,
         "cube_side": CUBE_SIDE,
-        "episodes": len(episodes),
+        "episodes": episode_count,
         "frames": int(len(states)),
         "state_mean": states.mean(0).tolist(),
         "state_std": np.maximum(states.std(0), STD_FLOOR_DEG).tolist(),
@@ -182,10 +193,22 @@ def write_meta(out_dir: str, episodes: list[dict]) -> dict:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--episodes", type=int, default=50, help="successful episodes to keep"
+        "--episodes", type=int, default=50, help="successful episodes to add"
     )
     parser.add_argument("--out", default="data/so101_pick")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--start-index",
+        type=int,
+        default=-1,
+        help="first episode number to write (default: after the existing ones). Give"
+        " disjoint ranges to run several collectors into one directory.",
+    )
+    parser.add_argument(
+        "--meta-only",
+        action="store_true",
+        help="just recompute meta.json from the episodes on disk",
+    )
     parser.add_argument(
         "--attempts", type=int, default=0, help="cap on attempts (0 = 3x episodes)"
     )
@@ -195,6 +218,14 @@ def main() -> None:
     args = parser.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
+    if args.meta_only:
+        meta = write_meta(args.out)
+        print(f"meta.json: {meta['episodes']} episodes, {meta['frames']} frames")
+        return
+
+    existing = len(glob.glob(os.path.join(args.out, "episode_*.npz")))
+    start = existing if args.start_index < 0 else args.start_index
+    print(f"{existing} episodes already in {args.out}; writing from index {start}")
     rng = np.random.default_rng(args.seed)
     model = sim.build_scene(cube_side=CUBE_SIDE)
     data = mujoco.MjData(model)
@@ -219,7 +250,7 @@ def main() -> None:
             )
             if not episode["success"]:
                 continue
-            save_episode(args.out, len(kept), episode)
+            save_episode(args.out, start + len(kept), episode)
             if args.video and len(kept) == 0:
                 tiled = np.concatenate(
                     list(episode["frames"].transpose(1, 0, 2, 3, 4)), axis=2
@@ -231,9 +262,10 @@ def main() -> None:
 
     if not kept:
         raise SystemExit("no successful episodes: check the expert before collecting")
-    meta = write_meta(args.out, kept)
+    meta = write_meta(args.out)
     print(
-        f"\nkept {len(kept)} episodes ({meta['frames']} frames) in {args.out}\n"
+        f"\nadded {len(kept)} episodes; {meta['episodes']} total"
+        f" ({meta['frames']} frames) in {args.out}\n"
         f"action mean {np.round(meta['action_mean'], 1)}\naction std  {np.round(meta['action_std'], 1)}"
     )
 

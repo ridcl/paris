@@ -36,6 +36,7 @@ CAMERAS = ("front", "side", "wrist")  # smolvla_base was trained with three view
 FPS = 30  # SO100/SO101 datasets are recorded at 30 Hz
 RENDER_SIZE = 256  # what those datasets store; `resize_with_pad` takes it to 512
 HOME_DEG = (0.0, -40.0, 60.0, 40.0, 0.0, 20.0)
+LIFT_SUCCESS_Z = 0.06  # cube centre height that counts as "picked up"
 
 # Centre of the jaw opening and a point 5 cm back along the gripper's pointing axis, both in
 # the `gripper` body frame. Derived by placing marker spheres at candidate offsets and
@@ -145,6 +146,17 @@ def reset(model: mujoco.MjModel, data: mujoco.MjData, qpos_deg=HOME_DEG) -> None
     mujoco.mj_forward(model, data)
 
 
+def place_cube(
+    model: mujoco.MjModel, data: mujoco.MjData, cube_xy, cube_side: float
+) -> None:
+    """Drop the cube at `cube_xy`, upright and at rest."""
+    adr = model.jnt_qposadr[model.body("cube").jntadr[0]]
+    data.qpos[adr : adr + 3] = [cube_xy[0], cube_xy[1], cube_side / 2]
+    data.qpos[adr + 3 : adr + 7] = [1, 0, 0, 0]
+    data.qvel[:] = 0
+    mujoco.mj_forward(model, data)
+
+
 def state_deg(model: mujoco.MjModel, data: mujoco.MjData) -> np.ndarray:
     return np.rad2deg(data.qpos[joint_addresses(model)])
 
@@ -193,6 +205,49 @@ def images_from_frames(frames: np.ndarray) -> list[jax.Array]:
         img = jnp.asarray(frame.astype(np.float32).transpose(2, 0, 1)[None] / 255.0)
         out.append(vla.resize_with_pad(img, 512, 512) * 2.0 - 1.0)
     return out
+
+
+def rollout(
+    model: mujoco.MjModel,
+    data: mujoco.MjData,
+    renderer: mujoco.Renderer,
+    policy,
+    *,
+    chunks: int = 2,
+    execute: int = 50,
+    key: jax.Array | None = None,
+    record: bool = True,
+) -> dict:
+    """Run a closed-loop episode: observe, ask `policy` for a chunk, execute part of it.
+
+    `policy` is any callable `(images, state_deg, key) -> [chunk, 6] degrees`, i.e. the
+    interface `paris.policy.Policy` implements. `execute` actions of each chunk are applied
+    before re-planning from a fresh observation, so `execute == chunk_size` is open-loop
+    within a chunk (LeRobot's default) and smaller values re-plan sooner.
+    """
+    key = jax.random.key(0) if key is None else key
+    frames, states, actions_taken = [], [], []
+    for chunk in range(chunks):
+        images, state, _ = observe(model, data, renderer)
+        key, chunk_key = jax.random.split(key)
+        chunk_actions = policy(images, state, chunk_key)
+        states.append(state)
+        for action in chunk_actions[:execute]:
+            apply_action(model, data, action)
+            actions_taken.append(action)
+            if record:
+                frames.append(
+                    np.concatenate(render_frames(model, data, renderer), axis=1)
+                )
+
+    cube_z = float(cube_pos(model, data)[2])
+    return {
+        "frames": np.stack(frames) if frames else np.empty(0),
+        "states": np.stack(states),
+        "actions": np.stack(actions_taken),
+        "cube_z": cube_z,
+        "success": cube_z > LIFT_SUCCESS_Z,
+    }
 
 
 def solve_ik(
